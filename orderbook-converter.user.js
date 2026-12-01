@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Universal Crypto Orderbook → IDR Converter (All-in-One)
 // @namespace    http://tampermonkey.net/
-// @version      3.3.0
-// @description  Universal realtime orderbook converter to IDR for Binance, Bybit, Kraken, Crypto.com, LBank, Gate.io, KuCoin, Bitget, MEXC, Ourbit, and OKX. Dark Glassmorphism UI, click-to-fill limit price.
+// @version      3.4.0
+// @description  Universal realtime orderbook converter to IDR for Binance, Bybit, Kraken, Crypto.com, LBank, Gate.io, KuCoin, Bitget, MEXC, Ourbit, OKX, and HTX (Huobi). Dark Glassmorphism UI, click-to-fill limit price.
 // @author       AntiGravity Senior Engineer
 // @match        https://www.binance.com/*/trade/*
 // @match        https://www.binance.com/trade/*
@@ -49,8 +49,15 @@
 // @match        https://*.okx.com/trade-spot/*
 // @match        https://*.okx.com/*/trade-spot/*
 // @match        https://*.okx.com/trade-swap/*
-// @match        https://*.okx.com/*/trade-swap/*
 // @match        https://*.okx.com/*
+// @match        https://www.htx.com/trade/*
+// @match        https://www.htx.com/*/trade/*
+// @match        https://htx.com/trade/*
+// @match        https://*.htx.com/trade/*
+// @match        https://*.htx.com/*/trade/*
+// @match        https://www.huobi.com/trade/*
+// @match        https://*.huobi.com/trade/*
+// @match        https://*.huobi.com/*/trade/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -847,7 +854,30 @@
         }
       }
 
-      // 11. Generic fallback: find any ask element in the exchange DOM and scroll its nearest scrollable ancestor
+      // 11. HTX (Huobi) Asks Container
+      if (href.includes('htx.com') || href.includes('huobi.com')) {
+        const htxTargets = [
+          '[class*="asks" i] [class*="list" i]',
+          '[class*="ask-list" i]',
+          '[class*="sell-orders" i]',
+          '[class*="order-book" i] [class*="ask" i]',
+          '[class*="depth" i] [class*="ask" i]',
+        ];
+        for (const sel of htxTargets) {
+          const el = document.querySelector(sel);
+          if (el && el.scrollHeight > el.clientHeight) {
+            const isAtTop = el.scrollTop <= 5;
+            const isNotAtBottom = el.scrollTop < el.scrollHeight - el.clientHeight - 10;
+            if (force || isAtTop || isNotAtBottom) {
+              el.scrollTop = el.scrollHeight;
+              el.dispatchEvent(new Event('scroll', { bubbles: true }));
+            }
+            return;
+          }
+        }
+      }
+
+      // 12. Generic fallback: find any ask element in the exchange DOM and scroll its nearest scrollable ancestor
       const sampleAsk = document.querySelector(
         '.orderbook-list.orderbook-ask .row-content, .orderbook-ask div, ' +
         '[class*="ask-"], [class*="sell-"], div.depth-list-item, [class*="listItem-"], ' +
@@ -1860,6 +1890,181 @@
     },
   };
 
+  // 12. HTX (HUOBI) ADAPTER (100% Client-Side Passive WS + React Fiber + Scoped DOM - Zero API Spam)
+  // HTX sudah rebrand dari Huobi; domain produksi htx.com, sisa huobi.com ikut di-match.
+  // Channel depth di HTX: market.<pair>.depth.step0 = snapshot penuh {tick:{bids,asks}}.
+  // Catatan implementasi: frame HTX di level jaringan ter-gzip, TAPI browser sudah meng-inflate
+  // sebelum event 'message' dipicu, jadi handler di bawah selalu menerima JSON string biasa.
+  let htxWsAsks = [];
+  let htxWsBids = [];
+  try {
+    if ((location.hostname.includes('htx.com') || location.hostname.includes('huobi.com')) && !win.__HTX_WS_INTERCEPTED__) {
+      win.__HTX_WS_INTERCEPTED__ = true;
+      const OrigWS = win.WebSocket;
+      if (OrigWS) {
+        win.WebSocket = function (...args) {
+          const ws = new OrigWS(...args);
+          ws.addEventListener('message', (ev) => {
+            try {
+              if (typeof ev.data !== 'string' || !ev.data.includes('depth')) return;
+              const msg = JSON.parse(ev.data);
+              const tick = msg?.tick;
+              if (!tick || typeof msg.ch !== 'string' || !msg.ch.endsWith('.depth.step0')) return;
+              if (Array.isArray(tick.asks) && tick.asks.length > 0) htxWsAsks = tick.asks;
+              if (Array.isArray(tick.bids) && tick.bids.length > 0) htxWsBids = tick.bids;
+            } catch (e) {}
+          });
+          return ws;
+        };
+        win.WebSocket.prototype = OrigWS.prototype;
+      }
+    }
+  } catch (e) {}
+
+  function getHtxFiber() {
+    try {
+      const candidates = document.querySelectorAll(
+        '[class*="order-book" i], [class*="orderbook" i], [class*="depth" i], .exchange-depth, .orderBook'
+      );
+      for (const el of candidates) {
+        const fiberKey = Object.keys(el).find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+        if (!fiberKey) continue;
+        let current = el[fiberKey];
+        let depth = 0;
+        while (current && depth < 30) {
+          const props = current.memoizedProps || current.pendingProps;
+          if (props && (Array.isArray(props.asks) || Array.isArray(props.bids))) {
+            return {
+              asks: Array.isArray(props.asks) ? props.asks : [],
+              bids: Array.isArray(props.bids) ? props.bids : [],
+            };
+          }
+          current = current.return || current.child;
+          depth++;
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  const HtxAdapter = {
+    name: 'HTX',
+    matches: (url) => url.includes('htx.com') || url.includes('huobi.com'),
+    getBaseCurrency: () => {
+      try {
+        // /trade/btc_usdt atau /trade/btcusdt (juga /<locale>/trade/...)
+        const m = location.pathname.match(/\/trade\/([a-z0-9]+)(?:[_\-]([a-z0-9]+))?/i);
+        if (m) {
+          if (m[2]) return m[2].toUpperCase();
+          // Format tanpa pemisah: tiap pair HTX berakhiran quote (usdt/usdc/btc/eth/ht/idr)
+          const joined = m[1].toUpperCase();
+          const quotes = ['USDT', 'USDC', 'IDR', 'BTC', 'ETH', 'HT'];
+          for (const q of quotes) {
+            if (joined.endsWith(q) && joined.length > q.length) return q;
+          }
+        }
+      } catch (e) {}
+      return 'USDT';
+    },
+    detectPrecision: () => {
+      try {
+        const el = document.querySelector(
+          '[class*="last-price" i], [class*="lastPrice" i], [class*="latest-price" i], .price-current, .ticker-price'
+        );
+        if (el) {
+          const txt = (el.value || el.textContent).trim().replace(/,/g, '');
+          if (txt.includes('.')) {
+            return Math.max(1, txt.split('.')[1].replace(/0+$/, '').length);
+          }
+        }
+      } catch (e) {}
+      return 2;
+    },
+    extract: (side) => {
+      const isAsk = side === 'ask';
+      if (isAsk) {
+        autoScrollExchangeAsks();
+      }
+
+      // 1. Passive WebSocket data — snapshot penuh, paling akurat & real-time
+      let sourceList = isAsk ? htxWsAsks : htxWsBids;
+
+      // 2. React Fiber internal instance
+      if (!sourceList || sourceList.length === 0) {
+        const fiber = getHtxFiber();
+        if (fiber) {
+          const list = isAsk ? fiber.asks : fiber.bids;
+          if (Array.isArray(list) && list.length > 0) sourceList = list;
+        }
+      }
+
+      // 3. Fallback ke Scoped DOM elements (100% Client-Side - Zero API Spam)
+      if (!sourceList || sourceList.length === 0) {
+        const askWrapper = document.querySelector(
+          '[class*="ask" i][class*="list" i], [class*="asks" i], [class*="sell" i][class*="order" i], [class*="depth" i] [class*="ask" i]'
+        );
+        const bidWrapper = document.querySelector(
+          '[class*="bid" i][class*="list" i], [class*="bids" i], [class*="buy" i][class*="order" i], [class*="depth" i] [class*="bid" i]'
+        );
+        const targetWrapper = isAsk ? askWrapper : bidWrapper;
+        if (targetWrapper) {
+          sourceList = Array.from(targetWrapper.querySelectorAll('[class*="row" i], [class*="item" i], div[role="row"], li, tr'));
+        }
+        if (isAsk) {
+          autoScrollExchangeAsks(true);
+        }
+      }
+
+      const items = [];
+      const seen = new Set();
+      for (const it of sourceList) {
+        let rawPrice = '';
+        let rawAmount = '';
+
+        if (Array.isArray(it)) {
+          rawPrice = String(it[0] ?? '');
+          rawAmount = String(it[1] ?? '');
+        } else if (typeof it === 'object' && it !== null) {
+          if (it.nodeType) {
+            const cells = it.querySelectorAll('span, div');
+            const pEl = it.querySelector('[class*="price" i]') || cells[0];
+            const aEl = it.querySelector('[class*="amount" i], [class*="size" i], [class*="vol" i]') || cells[1];
+            if (pEl) rawPrice = pEl.textContent.trim();
+            if (aEl) rawAmount = aEl.textContent.trim();
+          } else {
+            rawPrice = String(it.price ?? '');
+            rawAmount = String(it.amount ?? it.size ?? it.vol ?? '');
+          }
+        }
+
+        const price = parseNumber(rawPrice);
+        const amount = parseNumber(rawAmount);
+        if (isFinite(price) && price > 0) {
+          if (seen.has(price)) continue;
+          seen.add(price);
+          const formattedRaw = formatTokenPrice(rawPrice, price, 2);
+          items.push({ price, amount: isFinite(amount) ? amount : 0, rawPrice: formattedRaw });
+        }
+      }
+
+      if (isAsk) {
+        items.sort((a, b) => a.price - b.price);
+        return items.slice(0, 20).sort((a, b) => b.price - a.price);
+      }
+      items.sort((a, b) => b.price - a.price);
+      return items.slice(0, 20);
+    },
+    fillPrice: (price, precision) => {
+      const val = price.toFixed(precision);
+      const inputs = Array.from(
+        document.querySelectorAll(
+          'input[placeholder*="Price" i], input[placeholder*="Harga" i], input[name*="price" i], input[class*="price" i]'
+        )
+      ).filter((i) => i && !i.disabled && i.offsetParent !== null);
+      inputs.forEach((i) => setInputValue(i, val));
+    },
+  };
+
   // Registry of all adapters
   const ADAPTERS = [
     KrakenAdapter,
@@ -1873,6 +2078,7 @@
     MexcAdapter,
     OurbitAdapter,
     OkxAdapter,
+    HtxAdapter,
   ];
 
   function getActiveAdapter() {
@@ -2444,6 +2650,9 @@
       } else if (adapter && adapter.name === 'Ourbit') {
         const m = path.match(/\/exchange\/([A-Za-z0-9_\-]+)/i);
         if (m) return m[1].toUpperCase();
+      } else if (adapter && adapter.name === 'HTX') {
+        const m = path.match(/\/trade\/([A-Za-z0-9]+)(?:[_\-]([A-Za-z0-9]+))?/i);
+        if (m) return m[2] ? `${m[1]}_${m[2]}`.toUpperCase() : m[1].toUpperCase();
       }
 
       const gen = path.match(/\/(?:trade|exchange|spot)(?:\/spot)?\/([A-Za-z0-9]+)[_\-\/]([A-Za-z0-9]+)/i);
