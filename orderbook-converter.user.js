@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Universal Crypto Orderbook → IDR Converter (All-in-One)
 // @namespace    http://tampermonkey.net/
-// @version      3.4.0
+// @version      3.4.1
 // @description  Universal realtime orderbook converter to IDR for Binance, Bybit, Kraken, Crypto.com, LBank, Gate.io, KuCoin, Bitget, MEXC, Ourbit, OKX, and HTX (Huobi). Dark Glassmorphism UI, click-to-fill limit price.
 // @author       AntiGravity Senior Engineer
 // @match        https://www.binance.com/*/trade/*
@@ -857,11 +857,10 @@
       // 11. HTX (Huobi) Asks Container
       if (href.includes('htx.com') || href.includes('huobi.com')) {
         const htxTargets = [
-          '[class*="asks" i] [class*="list" i]',
+          '.list.asks',
+          '[class*="order-book" i] .list.asks',
+          '[class*="asks" i]',
           '[class*="ask-list" i]',
-          '[class*="sell-orders" i]',
-          '[class*="order-book" i] [class*="ask" i]',
-          '[class*="depth" i] [class*="ask" i]',
         ];
         for (const sel of htxTargets) {
           const el = document.querySelector(sel);
@@ -2000,15 +1999,32 @@
 
       // 3. Fallback ke Scoped DOM elements (100% Client-Side - Zero API Spam)
       if (!sourceList || sourceList.length === 0) {
+        // HTX adalah aplikasi VUE (bukan React), jadi jalur Fiber di atas tidak berlaku.
+        // Struktur order book HTX yang terverifikasi di produksi:
+        //   div.list.asks / div.list.bids
+        //     └ p.single-orderbook  (per level, atribut data-ee="fillPrice")
+        //         ├ span.price    ← harga
+        //         └ span.amount   ← jumlah
+        // Selektor generik [class*="row"/"item"] sebelumnya TIDAK cocok karena level-nya
+        // memakai <p class="single-orderbook">, bukan div/li/tr — inilah sebab asks/bids
+        // kosong ("Memuat…"). Urutan DOM: asks ASC (best di akhir), bids DESC (best di awal).
         const askWrapper = document.querySelector(
-          '[class*="ask" i][class*="list" i], [class*="asks" i], [class*="sell" i][class*="order" i], [class*="depth" i] [class*="ask" i]'
+          '.list.asks, [class*="order-book" i] [class*="ask" i], [class*="asks" i]'
         );
         const bidWrapper = document.querySelector(
-          '[class*="bid" i][class*="list" i], [class*="bids" i], [class*="buy" i][class*="order" i], [class*="depth" i] [class*="bid" i]'
+          '.list.bids, [class*="order-book" i] [class*="bid" i], [class*="bids" i]'
         );
         const targetWrapper = isAsk ? askWrapper : bidWrapper;
         if (targetWrapper) {
-          sourceList = Array.from(targetWrapper.querySelectorAll('[class*="row" i], [class*="item" i], div[role="row"], li, tr'));
+          // Utamakan level nyata HTX (.single-orderbook). Fallback generik hanya dipakai
+          // bila tidak ada .single-orderbook, karena [class*="item"] di halaman HTX ikut
+          // menangkap tombol IOC (el-tooltip maker item) yang bukan baris harga.
+          const levels = targetWrapper.querySelectorAll('.single-orderbook');
+          sourceList = Array.from(
+            levels.length > 0
+              ? levels
+              : targetWrapper.querySelectorAll('[class*="orderbook" i], [class*="row" i], div[role="row"], li, tr')
+          );
         }
         if (isAsk) {
           autoScrollExchangeAsks(true);
